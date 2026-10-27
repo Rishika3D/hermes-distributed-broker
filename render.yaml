@@ -1,0 +1,107 @@
+# Render Blueprint: 3 Hermes brokers (private services with persistent disks) + public dashboard.
+#
+# Deploy: Render dashboard -> New -> Blueprint -> connect this GitHub repo.
+# Brokers need persistent disks, which Render only offers on paid instances.
+#
+# Two values must match across services. Set them once in the dashboard's
+# Environment tab, using the same value for both:
+#   HERMES_CLUSTER_SECRET  (broker-to-broker auth)
+#   HERMES_API_KEY         (REST API key; the dashboard sends it server-side)
+# Generate one with: openssl rand -hex 32
+
+services:
+  - type: pserv
+    name: hermes-broker-1
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    plan: starter
+    disk:
+      name: hermes-data-1
+      mountPath: /opt/hermes/data
+      sizeGB: 1
+    envVars:
+      - key: HERMES_BROKER_ID
+        value: "1"
+      - key: HERMES_CLUSTER_SECRET
+        sync: false
+      - key: HERMES_API_KEY
+        sync: false
+      - key: HERMES_MEMBERS
+        value: 1@hermes-broker-1:9091,2@hermes-broker-2:9091,3@hermes-broker-3:9091
+      - key: HERMES_ACKS
+        value: all
+      - key: HERMES_GROUP_COMMIT
+        value: "true"
+      - key: HERMES_LINGER_MS
+        value: "2"
+      - key: HERMES_PEER_TIMEOUT_MS
+        value: "3000"
+
+  - type: pserv
+    name: hermes-broker-2
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    plan: starter
+    disk:
+      name: hermes-data-2
+      mountPath: /opt/hermes/data
+      sizeGB: 1
+    envVars:
+      - key: HERMES_BROKER_ID
+        value: "2"
+      - key: HERMES_CLUSTER_SECRET
+        sync: false
+      - key: HERMES_API_KEY
+        sync: false
+      - key: HERMES_MEMBERS
+        value: 1@hermes-broker-1:9091,2@hermes-broker-2:9091,3@hermes-broker-3:9091
+      - key: HERMES_ACKS
+        value: all
+      - key: HERMES_GROUP_COMMIT
+        value: "true"
+      - key: HERMES_LINGER_MS
+        value: "2"
+      - key: HERMES_PEER_TIMEOUT_MS
+        value: "3000"
+
+  - type: pserv
+    name: hermes-broker-3
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    plan: starter
+    disk:
+      name: hermes-data-3
+      mountPath: /opt/hermes/data
+      sizeGB: 1
+    envVars:
+      - key: HERMES_BROKER_ID
+        value: "3"
+      - key: HERMES_CLUSTER_SECRET
+        sync: false
+      - key: HERMES_API_KEY
+        sync: false
+      - key: HERMES_MEMBERS
+        value: 1@hermes-broker-1:9091,2@hermes-broker-2:9091,3@hermes-broker-3:9091
+      - key: HERMES_ACKS
+        value: all
+      - key: HERMES_GROUP_COMMIT
+        value: "true"
+      - key: HERMES_LINGER_MS
+        value: "2"
+      - key: HERMES_PEER_TIMEOUT_MS
+        value: "3000"
+
+  - type: web
+    name: hermes-dashboard
+    runtime: docker
+    dockerfilePath: ./dashboard/Dockerfile
+    dockerContext: ./dashboard
+    plan: starter
+    envVars:
+      - key: HERMES_BROKERS
+        value: http://hermes-broker-1:8081,http://hermes-broker-2:8081,http://hermes-broker-3:8081
+      - key: HERMES_API_KEY
+        sync: false
