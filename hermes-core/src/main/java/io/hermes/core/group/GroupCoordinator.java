@@ -20,9 +20,9 @@ public final class GroupCoordinator implements Closeable {
     public static final long SESSION_TIMEOUT_MS = 10_000;
 
     private final Map<String, ConsumerGroup> groups = new ConcurrentHashMap<>();
-    private final OffsetStore offsets;
+    private final CommittedOffsets offsets;
 
-    public GroupCoordinator(OffsetStore offsets) {
+    public GroupCoordinator(CommittedOffsets offsets) {
         this.offsets = offsets;
     }
 
@@ -72,7 +72,7 @@ public final class GroupCoordinator implements Closeable {
         offsets.commit(groupId, tp, offset);
     }
 
-    public long committed(String groupId, TopicPartition tp) {
+    public long committed(String groupId, TopicPartition tp) throws IOException {
         return offsets.committed(groupId, tp);
     }
 

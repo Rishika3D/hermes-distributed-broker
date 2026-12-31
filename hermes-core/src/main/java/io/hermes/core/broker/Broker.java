@@ -7,6 +7,7 @@ import io.hermes.core.cluster.PartitionAssigner;
 import io.hermes.core.group.GroupCoordinator;
 import io.hermes.core.group.JoinResult;
 import io.hermes.core.group.OffsetStore;
+import io.hermes.core.group.ReplicatedOffsets;
 import io.hermes.core.group.ConsumerGroup;
 import io.hermes.core.metrics.BrokerMetrics;
 import io.hermes.core.model.Message;
@@ -64,6 +65,7 @@ public class Broker implements Closeable, RaftNode.MetadataChannel {
     private final PeerChannels peers;
     private final RaftNode raft;
     private final Replicator replicator;
+    private final ReplicatedOffsets offsets;
     private final GroupCoordinator coordinator;
     private final BrokerMetrics metrics = new BrokerMetrics();
     private final BrokerServer server;
@@ -79,9 +81,11 @@ public class Broker implements Closeable, RaftNode.MetadataChannel {
         this.registry = new TopicRegistry(config.dataDir(), config.segmentBytes(),
                 config.groupCommit(), config.lingerMs(), assigner, config.brokerId());
         this.peers = new PeerChannels(cluster, config.clusterSecret(), config.peerTimeoutMs());
-        this.raft = new RaftNode(cluster, peers, this);
-        this.replicator = new Replicator(cluster, peers, metrics);
-        this.coordinator = new GroupCoordinator(new OffsetStore(config.dataDir().resolve("offsets.log")));
+        this.raft = new RaftNode(cluster, peers, this, config.dataDir().resolve("raft.state"));
+        this.replicator = new Replicator(cluster, peers, metrics, config.peerTimeoutMs());
+        this.offsets = new ReplicatedOffsets(cluster, peers, raft,
+                new OffsetStore(config.dataDir().resolve("offsets.log")));
+        this.coordinator = new GroupCoordinator(offsets);
         this.server = new BrokerServer(cluster.localNode().port(),
                 new RequestHandler(this, config.clusterSecret()));
     }
@@ -179,8 +183,8 @@ public class Broker implements Closeable, RaftNode.MetadataChannel {
 
     /**
      * Batched leader append: all records for one partition are written under a
-     * single {@link PartitionLog} lock with one fsync, then replicated as one
-     * frame. Durability is unchanged — the whole batch is fsynced on the leader
+     * single {@link PartitionLog} lock with one fsync, then replicated in log
+     * order (see {@link Replicator}). Durability is unchanged — the whole batch is fsynced on the leader
      * and quorum-replicated before this returns, so {@code acks=all} still
      * means every acked record is durable.
      */
@@ -192,7 +196,8 @@ public class Broker implements Closeable, RaftNode.MetadataChannel {
             throw new IllegalStateException("broker " + cluster.localId() + " does not host " + tp);
         }
         List<Message> stored = partition.log().appendBatch(records, System.currentTimeMillis());
-        boolean quorum = replicator.replicateBatch(tp, partitionCount, stored, partition.replicaIds());
+        long endOffset = stored.get(stored.size() - 1).offset() + 1;
+        boolean quorum = replicator.replicate(partition, partitionCount, endOffset);
         if (config.requireQuorum() && !quorum) {
             throw new QuorumNotReachedException("batch of " + stored.size() + " to " + tp
                     + " did not reach a majority of replicas " + partition.replicaIds() + "; not durable");
@@ -343,8 +348,8 @@ public class Broker implements Closeable, RaftNode.MetadataChannel {
         return results;
     }
 
-    /** Follower-side apply of a replicated batch (one fsync for the batch). */
-    public void applyReplicaBatch(String topic, int partitionCount, int partition, List<Message> messages)
+    /** Follower-side apply of a replicated batch (one fsync); returns this replica's end offset. */
+    public long applyReplicaBatch(String topic, int partitionCount, int partition, List<Message> messages)
             throws IOException {
         registry.ensureTopic(topic, partitionCount);
         TopicPartition tp = new TopicPartition(topic, partition);
@@ -352,19 +357,7 @@ public class Broker implements Closeable, RaftNode.MetadataChannel {
         if (local == null) {
             throw new IllegalStateException("broker " + cluster.localId() + " is not a replica of " + tp);
         }
-        local.log().appendBatchAssigned(messages);
-    }
-
-    /** Follower-side apply of a replicated message. */
-    public void applyReplica(String topic, int partitionCount, int partition, Message message)
-            throws IOException {
-        registry.ensureTopic(topic, partitionCount);
-        TopicPartition tp = new TopicPartition(topic, partition);
-        Partition local = registry.localPartition(tp);
-        if (local == null) {
-            throw new IllegalStateException("broker " + cluster.localId() + " is not a replica of " + tp);
-        }
-        local.log().appendAssigned(message);
+        return local.log().appendBatchAssigned(messages);
     }
 
     // ------------------------------------------------------------------- fetch
@@ -473,7 +466,7 @@ public class Broker implements Closeable, RaftNode.MetadataChannel {
         return WireEncoding.decodeLag(response.get("lag"));
     }
 
-    private List<Map<String, Object>> computeLag() {
+    private List<Map<String, Object>> computeLag() throws IOException {
         List<Map<String, Object>> entries = new ArrayList<>();
         for (ConsumerGroup group : coordinator.allGroups()) {
             for (int p = 0; p < group.partitionCount(); p++) {
@@ -599,6 +592,10 @@ public class Broker implements Closeable, RaftNode.MetadataChannel {
 
     public RaftNode raft() {
         return raft;
+    }
+
+    ReplicatedOffsets offsets() {
+        return offsets;
     }
 
     public GroupCoordinator coordinator() {

@@ -72,6 +72,7 @@ public final class PartitionLog implements Closeable {
         if (segments.isEmpty()) {
             segments.add(LogSegment.open(dir, 0L));
         }
+        activeSegment().discardTornTail();   // only the segment being written to can be torn
     }
 
     /**
@@ -84,7 +85,8 @@ public final class PartitionLog implements Closeable {
         if (committer == null) {
             synchronized (this) {
                 Message message = new Message(endOffset(), timestamp, key, value);
-                appendAssigned(message);
+                writeAssigned(message);
+                activeSegment().flush();
                 return message;
             }
         }
@@ -125,31 +127,23 @@ public final class PartitionLog implements Closeable {
     }
 
     /**
-     * Appends a message whose offset was already assigned by the partition
-     * leader (the replica path). Offsets at or below the current end are
-     * duplicates from replication retries and are ignored.
+     * Replica-side batch apply, with a single fsync. Records already stored (replication
+     * retries) are skipped; a record that would leave a gap is refused along with everything
+     * after it, so this log is always a prefix of the leader's. Syncs even when it wrote
+     * nothing: records left unsynced by an earlier failed fsync must not be reported as stored.
+     *
+     * @return this log's end offset afterwards, which is what tells the leader how much is
+     *         really stored here
      */
-    public synchronized void appendAssigned(Message message) throws IOException {
-        writeAssigned(message);
-        activeSegment().flush();
-    }
-
-    /**
-     * Replica-side batch apply: writes all records with a single fsync,
-     * mirroring {@link #appendBatch} so replication of a batch is also one
-     * flush on the follower.
-     */
-    public synchronized void appendBatchAssigned(List<Message> messages) throws IOException {
-        boolean wroteAny = false;
+    public synchronized long appendBatchAssigned(List<Message> messages) throws IOException {
         for (Message message : messages) {
-            if (message.offset() >= endOffset()) {
-                writeAssigned(message);
-                wroteAny = true;
+            if (message.offset() > endOffset()) {
+                break;
             }
+            writeAssigned(message);
         }
-        if (wroteAny) {
-            activeSegment().flush();
-        }
+        activeSegment().flush();
+        return endOffset();
     }
 
     /**

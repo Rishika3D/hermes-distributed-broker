@@ -74,7 +74,7 @@ public final class TopicRegistry implements Closeable {
     }
 
     private Topic materialize(String name, int partitionCount) {
-        Topic topic = topics.computeIfAbsent(name, n -> new Topic(n, partitionCount));
+        Topic topic = topics.containsKey(name) ? topics.get(name) : new Topic(name, partitionCount);
         for (int p = 0; p < topic.partitionCount(); p++) {
             TopicPartition tp = new TopicPartition(name, p);
             if (topic.localPartition(p) == null && assigner.isReplica(tp, localBrokerId)) {
@@ -88,6 +88,7 @@ public final class TopicRegistry implements Closeable {
                 }
             }
         }
+        topics.put(name, topic);    // published last: a visible topic can take writes
         return topic;
     }
 

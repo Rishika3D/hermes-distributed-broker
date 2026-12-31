@@ -4,8 +4,8 @@
 ![License](https://img.shields.io/badge/license-MIT-blue)
 ![Java](https://img.shields.io/badge/Java-21-orange)
 ![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3.5-green)
-![Tests](https://img.shields.io/badge/tests-163%20passing-brightgreen)
-![Coverage](https://img.shields.io/badge/coverage-core%2089.5%25%20%7C%20rest%2092.6%25-brightgreen)
+![Tests](https://img.shields.io/badge/tests-187%20passing-brightgreen)
+![Coverage](https://img.shields.io/badge/coverage-core%2092.1%25%20%7C%20rest%2092.9%25-brightgreen)
 
 A distributed message broker built from first principles in Java: topics, partitions, append-only
 write-ahead-log segments, consistent-hash partition placement, simplified Raft leader election,
@@ -95,8 +95,11 @@ Hot single-partition topic, 32 concurrent single-message producers (`benchmarks/
 | 1 node, RF=1 | 338 msgs/s (p50 95 ms) | **3,288 / 3,283 msgs/s** (p50 9.4 ms) | **9.7×** |
 | 3 nodes, RF=2 | 182 msgs/s (p50 123 ms) | **825 / 611 msgs/s** (p50 33–40 ms) | **3.4–4.5×** |
 
-RF=2 gains less because replication is still one synchronous frame per append, which group commit does
-not coalesce (only the leader's fsync is shared). Storage-layer proof (`GroupCommitTest`): **4,000
+In these runs RF=2 gained less because replication was one synchronous frame per append, with only the
+leader's fsync shared. Replication has since changed: concurrent producers now share a frame and the
+follower's fsync. The tables above were not re-measured. A before/after check of that change (3 brokers in
+one JVM on an M2 laptop, one partition, RF=2, 16 producer threads, 200 B values, median of 5 alternating
+runs) gave **485 → 1,001 msgs/s** for single messages and **46,160 → 58,579 msgs/s** for batches of 100. Storage-layer proof (`GroupCommitTest`): **4,000
 concurrent appends → 502 fsyncs (8.0× coalescing)**, every offset unique, contiguous and durable.
 The coordination was refactored into its own class this release; an interleaved A/B against the previous
 implementation showed **no performance change** (old 3,359 / 3,330 vs new 3,315 / 3,361 msgs/s).
@@ -132,6 +135,8 @@ your target Linux hardware.
 | 5,000 concurrent appends to one partition, 32 threads | **5,000 unique contiguous offsets, 0 duplicates**, all persisted |
 | Network partition (`SIGSTOP` a broker, then heal) | **No split-brain**; writes to healthy partitions kept succeeding; full recovery on heal |
 | Broker crash under load (`acks=all`) | Writes that cannot reach quorum are **rejected with 503**, never silently acknowledged |
+| Follower `kill -9`, torn log tail, restart | Caught up on the next writes; both replicas of every partition **byte-identical** |
+| Controller `kill -9` after an offset commit | The new controller returns the committed offset |
 | Protocol fuzzing | 50,000 malformed frames, **0 crashes, 0 hangs** |
 | One 126 MB request against a 96 MB heap | **Before: broker killed (OOM). After: 413/closed, broker alive, `/api/health` 200** |
 
@@ -187,11 +192,12 @@ Each partition is a `PartitionLog`: an ordered chain of append-only `LogSegment`
 `RecordSerde` (offset, timestamp, key, value), appended sequentially, **fsynced**, and never mutated.
 When the active segment exceeds `hermes.segment-bytes` (1 MiB default) it rolls to a new file named by
 its base offset. On startup segments are re-scanned to rebuild an in-memory `SparseIndex` (every 64th
-record → byte position), which also truncates torn trailing writes: reads seek to the nearest indexed
-position and scan forward.
+record → byte position): reads seek to the nearest indexed position and scan forward. A record left
+incomplete by a crash is cut off the end of the newest segment, and the removed bytes are saved beside it
+as `*.log.discarded`.
 
 **Batching & group commit.** A batch of N records is written under one lock acquisition with a **single
-`fsync`** and replicated as **one frame**. Independently, `GroupCommitter` coalesces fsyncs across
+`fsync`**. Independently, `GroupCommitter` coalesces fsyncs across
 *concurrent* producers: writers append under a short lock and take a ticket; one waiting thread at a
 time becomes the flusher and syncs; everyone whose ticket it covers is released. A writer is released
 **only after a sync that began after its write has succeeded**. If the sync throws, nobody is released:
@@ -210,7 +216,8 @@ forwarded straight to the leader.
 ### Simplified Raft (`io.hermes.core.raft`)
 
 `RaftNode` implements terms, randomized election timeouts (1.5–3 s), majority voting and leader
-heartbeats (400 ms). The elected leader is the **cluster controller**: it owns topic metadata
+heartbeats (400 ms). Term and vote are fsynced to `raft.state` before they are acted on, so a restart
+cannot give one term two leaders. The elected leader is the **cluster controller**: it owns topic metadata
 (piggybacked on heartbeats) and hosts the consumer-group coordinator. Simplified relative to full Raft:
 no replicated command log or commit indexes; data replication is per-partition, and metadata sync is
 last-writer-wins gossip from the leader. Election I/O happens outside the node's monitor (holding it
@@ -218,18 +225,22 @@ across network calls deadlocked two simultaneous candidates in an early version)
 
 ### Replication (`io.hermes.core.replication`)
 
-After the partition leader appends locally, `Replicator` pushes the record(s) synchronously to every
-alive follower and counts acks. The write is durable once a **majority of the replica set** (leader
-included) holds it. Followers apply records with leader-assigned offsets, so replication retries are
-idempotent. Under `acks=all` a write that misses quorum **fails with 503** rather than being silently
-acknowledged.
+After the partition leader has fsynced a write, `Replicator` brings every alive follower up to it before
+answering. One `FollowerSync` per follower and partition reads the leader's log from where the follower
+ends and sends it, so records arrive **in log order** however producers are scheduled, and concurrent
+producers share a frame. A follower refuses anything that would leave a gap and replies with its end
+offset, which keeps its log a prefix of the leader's. A follower that missed writes is **caught up** by
+the next write to that partition. The write is durable once a **majority of the replica set** (leader
+included) has stored it. Under `acks=all` a write that misses quorum **fails with 503** rather than being
+silently acknowledged.
 
 ### Consumer groups (`io.hermes.core.group`)
 
 `GroupCoordinator` lives on the controller; other brokers forward group frames to it. Each group tracks
 members and a generation counter; every membership change (join, leave, 10 s session expiry) bumps the
-generation and re-runs **range assignment**. Committed offsets go through `OffsetStore`, an append-only
-WAL fsynced per commit and replayed on startup. Commits are validated against the member's generation
+generation and re-runs **range assignment**. Committed offsets are **replicated to a majority of brokers**
+(`ReplicatedOffsets`), each keeping an fsynced append-only `OffsetStore`. A new controller reads a majority
+before serving offsets, and brokers refuse writes from a controller whose term is over. Commits are validated against the member's generation
 and ownership, so a zombie consumer that missed a rebalance cannot clobber another member's progress.
 
 ### Wire protocol (`io.hermes.core.net`)
@@ -411,6 +422,9 @@ Put a TLS-terminating reverse proxy in front to expose the REST API or dashboard
 |---|---|---|
 | `503 … did not reach a majority of replicas … not durable` | A follower is down, partitioned, or too slow | Check `/api/cluster` liveness and the `failed:` peer warnings; retry. The record may already exist on the leader (at-least-once) |
 | `502 Read timed out` | A peer reply took longer than `HERMES_PEER_TIMEOUT_MS` (disk saturated, long fsync queue) | Reduce concurrency or move to faster disks; raise `HERMES_PEER_TIMEOUT_MS` if latency is legitimately higher. The write may still have been applied |
+| `503 … storing committed offsets reached 1 of the 2 brokers needed` | Fewer than a majority of brokers answered an offset commit | Retry; check `/api/cluster` liveness |
+| `ERROR … ends at N, past the leader's M` | The partition leader lost data (for example a wiped disk) and the follower holds more than it | Replication of that partition stops on purpose. Keep the follower's directory: it has the records |
+| A `*.log.discarded` file appears | A crash left a partial record, or the segment is damaged | The broker starts normally; inspect the file if you did not expect a crash |
 | `503 no controller elected yet` | Election in progress or no majority up | Wait ~2–3 s; if persistent, fewer than a majority of brokers are alive |
 | First write(s) after an idle period fail, then succeed | (fixed in this release) stale pooled peer connections | Upgrade; see hardening log #10 |
 | `401` | Missing/wrong `X-API-Key` | Send the key (dashboard: set `HERMES_API_KEY` on the *dashboard* server) |
@@ -461,9 +475,9 @@ docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD/.trivyigno
 
 ## Testing
 
-**163 tests: 151 Java (JUnit 5), 7 dashboard (`node:test`), 5 Python (`unittest`)**, all passing. One Java
+**187 tests: 175 Java (JUnit 5), 7 dashboard (`node:test`), 5 Python (`unittest`)**, all passing. One Java
 test (`ListenBacklogTest`) runs only on Linux; the full Java suite was also run on a real Linux kernel with
-JDK 21 (151/151). JaCoCo coverage: **hermes-core 89.5% instructions / 78.8% branches, hermes-rest 92.6% / 75.6%**.
+JDK 21 (175/175). JaCoCo coverage: **hermes-core 92.1% instructions / 83.8% branches, hermes-rest 92.9% / 79.5%**.
 
 ```bash
 mvn verify                                        # Java tests + JaCoCo
@@ -474,7 +488,8 @@ python3 -m unittest discover -s clients/python    # client retry/failover tests
 
 | Layer | Approach | Examples |
 |---|---|---|
-| Storage / WAL | Real temp files, crash/torn-write recovery, batching = 1 fsync | `PartitionLogTest`, `PartitionLogBatchTest`, `RecordSerdeTest` |
+| Storage / WAL | Real temp files, a torn write at every byte of a record, batching = 1 fsync | `PartitionLogTest`, `PartitionLogBatchTest`, `RecordSerdeTest` |
+| Replication and offsets | Concurrent producers, follower restart, controller loss, lost majority | `ReplicaConsistencyTest`, `FollowerSyncTest`, `OffsetFailoverTest`, `OffsetStoreTest`, `RaftNodeStateTest` |
 | Concurrency | Multi-threaded stress; **fault injection** for failed fsyncs | `GroupCommitTest`, `GroupCommitterTest`, `ConnectionCapTest` |
 | Pure logic | Fast deterministic unit tests | `ConsistentHashRingTest`, `PartitionAssignerTest`, `ClusterStateTest`, `BrokerConfigTest`, `LogThrottleTest` |
 | Networking | Stub peers (silent/slow/dropping), listen-backlog burst (Linux), round-trip and fuzz | `PeerClientTimeoutTest`, `PeerClientStaleConnectionTest`, `ListenBacklogTest`, `MessageCodecTest`, `FuzzAndAuthTest` |
@@ -520,6 +535,13 @@ Issues found in a project-wide review and while deploying, each with how it was 
 | 13 | **Linux dropped connection bursts**: the server's listen backlog was Java's default 50, so on Linux overflow SYNs were retransmitted a second later and tripped the 1 s connect timeout. macOS hides this, and my first test there wrongly cleared it | New Linux-only test: **423 of 500** simultaneous connects delayed ≥ 900 ms (worst 2.2 s). In the deployed containers: 5 / 50 / 129 / 257 delayed at 100 / 200 / 400 / 800 | Backlog 1,024 (capped by `net.core.somaxconn`). Test green; deployed bursts: **0 delayed** at every size |
 | 14 | **Vulnerable dependencies and images**: Trivy found 9 CRITICAL + 30 HIGH in the broker image and 4 CRITICAL + 41 HIGH in the dashboard image (including Next.js 14.2.15 CVE-2025-29927) | Trivy before/after, `npm audit` | Spring Boot 3.5.16, Tomcat 10.1.61, Jackson 2.21.8, Next.js 15.5.28 + React 19, Node 22 base, npm and an unused Go binary removed from runtime images, OS packages upgraded at build time, `output: standalone`. Two non-reachable Spring CVEs documented in `.trivyignore` |
 | 15 | Compose did not pass `HERMES_PEER_TIMEOUT_MS`; no license | n/a | Exposed in compose and `.env.example`; MIT license added |
+| 16 | **Followers silently dropped acknowledged records**: concurrent producers replicated out of order, and the follower skipped the earlier batch as a duplicate while still acknowledging it | 2,400 writes acknowledged with `acks=all`; the follower held 813–863 with group commit on, 2,333–2,373 with it off | Ordered replication from the leader's log; followers refuse gaps and report their end offset; lagging followers are caught up |
+| 17 | **A torn record was never cut off**, so the next append after a crash was unreadable | Cut a record, appended, read back: right key, garbage value | The partial tail is removed on open and saved as `*.discarded`. Test cuts at every byte of a record |
+| 18 | **Committed offsets were lost when the controller changed** | Committed 42, stopped the controller, the new one returned -1 | Offsets replicated to a majority with term fencing |
+| 19 | Raft term and vote lived only in memory | Found by reading the code (no double leader was reproduced) | Fsynced to `raft.state` before use |
+| 20 | A new topic was visible before its partitions were open, so an early produce failed with `does not host` | Failed once in 20 repeated test runs; a direct test saw 0 of 64 partitions | Topic published after its partitions are open |
+
+The earlier test suite passed with rows 16–18 present: no test compared a follower's log with the leader's.
 
 **Not reproduced (item 9 context).** In earlier cold-start overload runs ~2% of heavy batch requests failed (503 or
 502); I could not reproduce them in six cold-start runs after item 9 (0 failures at both 3,000 and
@@ -539,9 +561,17 @@ Deliberate simplifications and honest gaps (also see `CERTIFICATION.md`):
 - **Static membership; no data-plane leader failover.** Partitions *led* by a crashed or partitioned
   broker reject writes until it returns (measured). Raft re-elects the *controller* in ~1.6 s, but
   partition leadership follows the static ring.
-- **No follower catch-up.** A broker that was offline is not back-filled with writes it missed.
-- **Raft is simplified:** no replicated log; `term`/`votedFor` are in memory, not persisted;
-  group membership resets if the controller changes (offsets are durable).
+- **Catch-up is lazy.** A broker that was offline gets the writes it missed only when that partition is
+  next written to. Until a large backlog has been sent, writes to the partition can fail with 503.
+- **Raft is simplified:** no replicated log; group membership resets if the controller changes (committed
+  offsets survive).
+- **Offset reads are not linearizable.** A controller cut off from the majority can serve an old offset
+  until it learns of the new term, which means redelivery. It cannot acknowledge a commit.
+- **Records have no checksum.** Damage inside the newest segment looks like a torn write: the rest of
+  that segment is moved to `*.discarded`.
+- **Upgrading from a release before these fixes:** stop all brokers and upgrade them together. Gaps
+  already in a follower's log are not repaired; delete that partition's directory on the follower (it is
+  refilled on the next write) or start with empty volumes.
 - **No high-watermark.** Fetches from a lagging follower can briefly miss the newest records.
 - **At-least-once.** A request that fails after the leader stored the record (quorum miss or peer
   timeout) may duplicate on retry. A batch spanning several partitions is **not atomic**: some
@@ -561,9 +591,9 @@ Deliberate simplifications and honest gaps (also see `CERTIFICATION.md`):
 ### Roadmap
 
 0. Spring Boot 4 / Spring Framework 7 migration, to close the two accepted CVEs.
-1. Follower catch-up via pull-based replication, a prerequisite for (2).
+1. Background catch-up for idle partitions, and record checksums.
 2. Data-plane leader failover: promote an in-sync replica when a partition leader dies.
-3. Persisted Raft state; batched replication frames; lock-free reads; log retention.
+3. Lock-free reads; log retention.
 4. A binary client protocol (expected to matter only at high batch sizes, where JSON parsing becomes
    visible; ~0 benefit for single-message writes, which are fsync-bound).
 

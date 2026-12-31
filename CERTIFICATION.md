@@ -1,5 +1,9 @@
 # Hermes — Production Certification Report
 
+> **Historical report.** Later testing found three data-loss bugs it missed (follower records, torn
+> log tails, committed offsets). They are fixed; see rows 16–20 of the hardening log in `README.md`.
+> Its statements about follower catch-up and in-memory Raft state no longer apply.
+
 **Scope:** runtime verification under real operating conditions (not code review).
 **Method:** every number below is captured from an actual run — JFR, GC logs, `jcmd`,
 `lsof`, live HTTP, or a JUnit run. Environment: single macOS host, 3 JVMs sharing one

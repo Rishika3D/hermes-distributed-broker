@@ -36,6 +36,12 @@ public enum FrameType {
     GROUP_LAG(38),
     GROUP_LAG_ACK(39),
 
+    // Committed offsets, from the controller to every other broker
+    OFFSET_REPLICATE(50),
+    OFFSET_REPLICATE_ACK(51),
+    OFFSET_SNAPSHOT(52),
+    OFFSET_SNAPSHOT_ACK(53),
+
     ERROR(99);
 
     private final byte code;

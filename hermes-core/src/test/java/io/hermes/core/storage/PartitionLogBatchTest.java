@@ -82,6 +82,29 @@ class PartitionLogBatchTest {
     }
 
     @Test
+    void batchThatWouldLeaveAGapIsRefused() throws IOException {
+        try (PartitionLog log = PartitionLog.open(dir, 8 * 1024 * 1024)) {
+            List<Message> early = List.of(new Message(0, 1, "k", "a"), new Message(1, 1, "k", "b"));
+            List<Message> late = List.of(new Message(2, 1, "k", "c"));
+            assertEquals(0, log.appendBatchAssigned(late), "offsets 0 and 1 are missing");
+            assertEquals(2, log.appendBatchAssigned(early));
+            assertEquals(3, log.appendBatchAssigned(late));
+            assertEquals(3, log.read(0, 10).size());
+        }
+    }
+
+    /** An fsync may have failed after the records were written, so asking must sync before answering. */
+    @Test
+    void probeSyncsBeforeReportingWhatIsStored() throws IOException {
+        try (PartitionLog log = PartitionLog.open(dir, 8 * 1024 * 1024)) {
+            log.appendBatchAssigned(List.of(new Message(0, 1, "k", "a")));
+            long before = log.totalFlushes();
+            assertEquals(1, log.appendBatchAssigned(List.of()));
+            assertEquals(1, log.totalFlushes() - before);
+        }
+    }
+
+    @Test
     void batchRollsSegmentsAndStaysReadable() throws IOException {
         try (PartitionLog log = PartitionLog.open(dir, 512)) { // tiny segments force rolls
             log.appendBatch(records(200), 1L);

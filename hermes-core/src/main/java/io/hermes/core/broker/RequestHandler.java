@@ -57,9 +57,9 @@ public final class RequestHandler implements WireHandler {
             case HEARTBEAT -> broker.raft().handleHeartbeat(request);
 
             case REPLICATE -> {
-                broker.applyReplicaBatch(request.get("topic"), request.getInt("partitionCount"),
-                        request.getInt("partition"), request.records());
-                yield WireMessage.of(FrameType.REPLICATE_ACK);
+                long endOffset = broker.applyReplicaBatch(request.get("topic"),
+                        request.getInt("partitionCount"), request.getInt("partition"), request.records());
+                yield WireMessage.of(FrameType.REPLICATE_ACK).header("endOffset", endOffset);
             }
 
             case PRODUCE -> {
@@ -127,6 +127,9 @@ public final class RequestHandler implements WireHandler {
                 yield WireMessage.of(FrameType.FETCH_OFFSETS_ACK)
                         .header("offsets", WireEncoding.encodeOffsets(offsets));
             }
+
+            case OFFSET_REPLICATE -> broker.offsets().handleReplicate(request);
+            case OFFSET_SNAPSHOT -> broker.offsets().handleSnapshot(request);
 
             case GROUP_LAG -> WireMessage.of(FrameType.GROUP_LAG_ACK)
                     .header("lag", WireEncoding.encodeLag(broker.lag()));

@@ -6,7 +6,9 @@ import java.io.BufferedInputStream;
 import java.io.Closeable;
 import java.io.DataInputStream;
 import java.io.FileInputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
@@ -21,6 +23,8 @@ import java.util.List;
  * scanning the file on open, which also recovers cleanly from torn writes.
  */
 public final class LogSegment implements Closeable {
+
+    private static final System.Logger LOG = System.getLogger(LogSegment.class.getName());
 
     /** Every Nth record gets an index entry. */
     private static final int INDEX_INTERVAL = 64;
@@ -59,8 +63,9 @@ public final class LogSegment implements Closeable {
     /** Rebuilds the sparse index, record count and next offset by scanning the file. */
     private void recover() throws IOException {
         long position = 0;
-        try (DataInputStream in = new DataInputStream(
-                new BufferedInputStream(new FileInputStream(file.toFile())))) {
+        try (CountingInputStream counter = new CountingInputStream(
+                new BufferedInputStream(new FileInputStream(file.toFile())));
+             DataInputStream in = new DataInputStream(counter)) {
             while (true) {
                 Message message = RecordSerde.read(in);
                 if (message == null) {
@@ -69,12 +74,38 @@ public final class LogSegment implements Closeable {
                 if (recordCount % INDEX_INTERVAL == 0) {
                     index.add(message.offset(), position);
                 }
-                position += message.sizeInBytes();
+                position = counter.count;
                 recordCount++;
                 nextOffset = message.offset() + 1;
             }
         }
         sizeBytes = position;
+    }
+
+    /**
+     * Cuts off whatever follows the last complete record, as left by a crash mid-write. The cut
+     * matters: the channel appends at the end of the file, so a torn record left in place would
+     * run into the next one and make it unreadable. Records carry no checksum, so damage can
+     * look like a torn tail; the bytes removed are therefore saved beside the segment first.
+     */
+    synchronized void discardTornTail() throws IOException {
+        long end = writeChannel.size();
+        if (end <= sizeBytes) {
+            return;
+        }
+        Path saved = file.resolveSibling(file.getFileName() + ".discarded");
+        try (FileChannel source = FileChannel.open(file, StandardOpenOption.READ);
+             FileChannel target = FileChannel.open(saved, StandardOpenOption.CREATE,
+                     StandardOpenOption.WRITE, StandardOpenOption.APPEND)) {
+            for (long from = sizeBytes; from < end; ) {
+                from += source.transferTo(from, end - from, target);
+            }
+            target.force(true);
+        }
+        LOG.log(System.Logger.Level.WARNING, "cutting " + (end - sizeBytes)
+                + " bytes of an incomplete record off " + file + "; saved to " + saved);
+        writeChannel.truncate(sizeBytes);
+        writeChannel.force(true);
     }
 
     public synchronized void append(Message message) throws IOException {
@@ -153,5 +184,33 @@ public final class LogSegment implements Closeable {
     @Override
     public void close() throws IOException {
         writeChannel.close();
+    }
+
+    /** Counts the bytes handed out, giving the exact file position after each record. */
+    private static final class CountingInputStream extends FilterInputStream {
+
+        private long count;
+
+        CountingInputStream(InputStream in) {
+            super(in);
+        }
+
+        @Override
+        public int read() throws IOException {
+            int b = super.read();
+            if (b >= 0) {
+                count++;
+            }
+            return b;
+        }
+
+        @Override
+        public int read(byte[] buffer, int offset, int length) throws IOException {
+            int n = super.read(buffer, offset, length);
+            if (n > 0) {
+                count += n;
+            }
+            return n;
+        }
     }
 }

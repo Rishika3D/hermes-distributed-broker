@@ -1,70 +1,85 @@
 package io.hermes.core.group;
 
 import io.hermes.core.model.TopicPartition;
+import io.hermes.core.storage.LineLog;
 
-import java.io.BufferedWriter;
-import java.io.Closeable;
-import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.OutputStreamWriter;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Durable store for committed consumer offsets: an append-only text WAL of
- * {@code group topic partition offset} lines, replayed into memory on open.
- * The latest line for a key wins, so commits are simply appended. Each commit
- * is fsync'd (like the message log) so an acknowledged offset survives a power
- * loss, not merely a process crash.
+ * This broker's own copy of the committed consumer offsets: an append-only log replayed into
+ * memory on open, where the entry with the highest version wins. Each write is fsynced, so an
+ * acknowledged offset survives a power loss, not merely a process crash.
+ *
+ * <p>In a cluster every broker holds a copy and {@link ReplicatedOffsets} keeps them in step.
  */
-public final class OffsetStore implements Closeable {
+public final class OffsetStore implements CommittedOffsets {
 
-    private final Path file;
-    private final Map<String, Long> committed = new ConcurrentHashMap<>();
-    private final FileOutputStream fileOut;
-    private final BufferedWriter writer;
+    private static final System.Logger LOG = System.getLogger(OffsetStore.class.getName());
+
+    private final Map<String, CommittedOffset> latest = new ConcurrentHashMap<>();
+    private final LineLog log;
+    private int fencedTerm;     // guarded by this
 
     public OffsetStore(Path file) throws IOException {
-        this.file = file.toAbsolutePath();
-        Path parent = this.file.getParent();
-        if (parent != null) {
-            Files.createDirectories(parent);
-        }
-        replay();
-        this.fileOut = new FileOutputStream(file.toFile(), true);
-        this.writer = new BufferedWriter(new OutputStreamWriter(fileOut, StandardCharsets.UTF_8));
+        this.log = LineLog.open(file, line -> {
+            try {
+                keepIfNewer(CommittedOffset.decode(line));
+            } catch (IllegalArgumentException malformed) {
+                LOG.log(System.Logger.Level.WARNING, "skipping a line of " + file + ": " + malformed.getMessage());
+            }
+        });
     }
 
-    private void replay() throws IOException {
-        if (!Files.exists(file)) {
+    /** Commits to this copy only, on top of whatever it holds. */
+    @Override
+    public synchronized void commit(String group, TopicPartition tp, long offset) throws IOException {
+        CommittedOffset current = latest.get(key(group, tp));
+        apply(fencedTerm, List.of(current == null
+                ? new CommittedOffset(group, tp, offset, 0, 1)
+                : new CommittedOffset(group, tp, offset, current.term(), current.sequence() + 1)));
+    }
+
+    @Override
+    public long committed(String group, TopicPartition tp) {
+        CommittedOffset entry = latest.get(key(group, tp));
+        return entry == null ? -1 : entry.offset();
+    }
+
+    /**
+     * Durably stores the entries that are newer than what this copy holds, on behalf of the
+     * controller of {@code term}. Refused once a later controller has taken a snapshot.
+     */
+    public synchronized void apply(int term, List<CommittedOffset> entries) throws IOException {
+        if (term < fencedTerm) {
+            throw new IllegalStateException("offsets are now owned by the controller of term " + fencedTerm
+                    + "; refusing a write from term " + term);
+        }
+        List<CommittedOffset> newer = entries.stream()
+                .filter(e -> e.isNewerThan(latest.get(key(e.group(), e.partition())))).toList();
+        if (newer.isEmpty()) {
             return;
         }
-        List<String> lines = Files.readAllLines(file);
-        for (String line : lines) {
-            String[] parts = line.trim().split(" ");
-            if (parts.length != 4) {
-                continue; // torn trailing write
-            }
-            committed.put(key(parts[0], new TopicPartition(parts[1], Integer.parseInt(parts[2]))),
-                    Long.parseLong(parts[3]));
-        }
+        log.append(newer.stream().map(CommittedOffset::encode).toList());
+        newer.forEach(this::keepIfNewer);
     }
 
-    public synchronized void commit(String group, TopicPartition tp, long offset) throws IOException {
-        writer.write(group + " " + tp.topic() + " " + tp.partition() + " " + offset);
-        writer.newLine();
-        writer.flush();
-        fileOut.getFD().sync(); // fsync: survive power loss, not just process crash
-        committed.put(key(group, tp), offset);
+    /**
+     * Everything stored here, for the new controller of {@code term}. From now on writes from
+     * earlier controllers are refused, so none can be acknowledged that the new one did not see.
+     */
+    public synchronized List<CommittedOffset> snapshotFor(int term) {
+        fencedTerm = Math.max(fencedTerm, term);
+        return new ArrayList<>(latest.values());
     }
 
-    /** The committed offset (next offset to consume), or -1 if never committed. */
-    public long committed(String group, TopicPartition tp) {
-        return committed.getOrDefault(key(group, tp), -1L);
+    private void keepIfNewer(CommittedOffset entry) {
+        latest.merge(key(entry.group(), entry.partition()), entry,
+                (old, candidate) -> candidate.isNewerThan(old) ? candidate : old);
     }
 
     private static String key(String group, TopicPartition tp) {
@@ -73,6 +88,6 @@ public final class OffsetStore implements Closeable {
 
     @Override
     public void close() throws IOException {
-        writer.close();
+        log.close();
     }
 }

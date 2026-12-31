@@ -7,6 +7,10 @@ import io.hermes.core.net.PeerChannels;
 import io.hermes.core.net.WireMessage;
 
 import java.io.Closeable;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Path;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -17,8 +21,9 @@ import java.util.concurrent.TimeUnit;
  * A simplified Raft node: terms, randomized election timeouts, majority voting
  * and leader heartbeats. The elected leader acts as the cluster controller —
  * it owns topic metadata (piggybacked on heartbeats so followers converge) and
- * hosts the consumer group coordinator. Log matching and commit indexes from
- * full Raft are intentionally omitted; data replication is handled per
+ * hosts the consumer group coordinator. The term and vote are fsynced before
+ * they are acted on, so a restart cannot give one term two leaders. Log matching
+ * and commit indexes from full Raft are intentionally omitted; data replication is handled per
  * partition by {@link io.hermes.core.replication.Replicator}.
  */
 public final class RaftNode implements Closeable {
@@ -40,6 +45,7 @@ public final class RaftNode implements Closeable {
     private final ClusterState cluster;
     private final PeerChannels peers;
     private final MetadataChannel metadata;
+    private final RaftStateLog state;
     private final ScheduledExecutorService scheduler =
             Executors.newSingleThreadScheduledExecutor(r -> {
                 Thread t = new Thread(r, "raft-" + System.nanoTime());
@@ -54,10 +60,14 @@ public final class RaftNode implements Closeable {
     private volatile long electionDeadline;
     private volatile long lastHeartbeatSent;
 
-    public RaftNode(ClusterState cluster, PeerChannels peers, MetadataChannel metadata) {
+    public RaftNode(ClusterState cluster, PeerChannels peers, MetadataChannel metadata, Path stateFile)
+            throws IOException {
         this.cluster = cluster;
         this.peers = peers;
         this.metadata = metadata;
+        this.state = new RaftStateLog(stateFile);
+        this.currentTerm = state.term();
+        this.votedFor = state.votedFor();
     }
 
     public void start() {
@@ -88,10 +98,9 @@ public final class RaftNode implements Closeable {
     private void startElection() {
         int term;
         synchronized (this) {
-            role = RaftRole.CANDIDATE;
-            currentTerm++;
-            votedFor = cluster.localId();
             resetElectionDeadline();
+            rememberTermAndVote(currentTerm + 1, cluster.localId());
+            role = RaftRole.CANDIDATE;
             term = currentTerm;
         }
         int votes = 1;
@@ -162,7 +171,7 @@ public final class RaftNode implements Closeable {
         }
         boolean granted = term == currentTerm && (votedFor == null || votedFor == candidateId);
         if (granted) {
-            votedFor = candidateId;
+            rememberTermAndVote(term, candidateId);
             resetElectionDeadline();
         }
         cluster.markAlive(candidateId);
@@ -176,9 +185,8 @@ public final class RaftNode implements Closeable {
         int remoteLeader = request.getInt("leaderId");
         if (term >= currentTerm) {
             if (term > currentTerm) {
-                votedFor = null;
+                rememberTermAndVote(term, null);
             }
-            currentTerm = term;
             role = RaftRole.FOLLOWER;
             leaderId = remoteLeader;
             resetElectionDeadline();
@@ -208,10 +216,34 @@ public final class RaftNode implements Closeable {
     }
 
     private synchronized void stepDown(int newTerm) {
-        currentTerm = newTerm;
+        if (newTerm <= currentTerm) {
+            return;     // another thread already moved past it
+        }
+        rememberTermAndVote(newTerm, null);
         role = RaftRole.FOLLOWER;
-        votedFor = null;
         resetElectionDeadline();
+    }
+
+    /** Durable before it takes effect: nobody may learn of a vote we could forget. */
+    private void rememberTermAndVote(int term, Integer vote) {
+        if (term == currentTerm && Objects.equals(vote, votedFor)) {
+            return;
+        }
+        try {
+            state.record(term, vote);
+        } catch (IOException e) {
+            throw new UncheckedIOException("could not persist raft term " + term, e);
+        }
+        currentTerm = term;
+        votedFor = vote;
+    }
+
+    /** Accepts a request from the controller of {@code term}, or refuses it if that term is over. */
+    public synchronized void followLeaderOfTerm(int term) {
+        if (term < currentTerm) {
+            throw new IllegalStateException("term " + term + " is over; this broker is in term " + currentTerm);
+        }
+        stepDown(term);
     }
 
     private void resetElectionDeadline() {
@@ -222,6 +254,11 @@ public final class RaftNode implements Closeable {
 
     public boolean isLeader() {
         return role == RaftRole.LEADER;
+    }
+
+    /** The current term if this broker leads it, else -1. */
+    public synchronized int leaderTerm() {
+        return role == RaftRole.LEADER ? currentTerm : -1;
     }
 
     public int leaderId() {
@@ -237,7 +274,8 @@ public final class RaftNode implements Closeable {
     }
 
     @Override
-    public void close() {
+    public void close() throws IOException {
         scheduler.shutdownNow();
+        state.close();
     }
 }
